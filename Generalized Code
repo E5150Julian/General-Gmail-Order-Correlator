@@ -1,0 +1,238 @@
+/**
+ * Generalized Email Processing — Intent Showcase
+ * ----------------------------------------------
+ * What this does:
+ * 1) Scans unread emails from configured senders (optionally filtered by subject keywords).
+ * 2) Extracts an external "Order ID" (or any token) using a regex per sender.
+ * 3) Searches your mailbox for a related confirmation/receipt thread containing that token.
+ * 4) Parses a date/time from the related message (e.g., an event date).
+ * 5) Labels the original thread as Z_Today or Z_Tomorrow when appropriate.
+ *
+ * Replace ONLY the CONFIG section to adapt to any domain.
+ */
+
+function runProcessing() {
+  try {
+    CONFIG.providers.forEach((p) => processProvider(p));
+    Logger.log("Finished processing all providers.");
+  } catch (err) {
+    Logger.log("Fatal error in runProcessing: " + err.message);
+  }
+}
+
+/** =========================
+ * CONFIG: Tweak to your world
+ * ========================= */
+const CONFIG = {
+  // Define each source of incoming mail you want to parse
+  providers: [
+    // Example provider — replace with your real ones
+    {
+      name: "GenericSellerA",
+      from: "seller-a@example.com",
+      subjectIncludes: ["Action Required", "Order"], // optional; any matches allowed
+      tokenPattern: /Order(?:\s*ID|#)?\s*[:\-]?\s*([A-Za-z0-9\-]+)/i, // capture group 1 = token
+    },
+    {
+      name: "GenericSellerB",
+      from: "alerts@example.org",
+      subjectIncludes: [], // no filtering by subject
+      tokenPattern: /\(Ref[:\s]*([A-Za-z0-9]+)\)/i,
+    },
+  ],
+
+  // How to locate the “matching” thread once you have the token.
+  // This is intentionally generic. Refine query parts for your domain.
+  // Use ${TOKEN} where the captured identifier should be injected.
+  matchingSearchTemplates: [
+    'is:read subject:"Order" "${TOKEN}"',
+    'is:read subject:"Confirmation" "${TOKEN}"',
+    'is:read "${TOKEN}"', // broad fallback
+  ],
+
+  // How to extract a date/time from the matching messages.
+  // Provide one or more body regex patterns. The first capturing group should be a full datetime string.
+  // Keep these broad; adjust to your real email phrasing.
+  datetimeExtractors: [
+    // e.g., "On 09/04/2025 at 7:30 PM"
+    /On\s+(\d{1,2}\/\d{1,2}\/\d{4}\s+at\s+\d{1,2}:\d{2}\s*(?:AM|PM))/i,
+    // e.g., "Event Date: 9/4/2025 19:30"
+    /Event\s*Date[:\s]+\s*(\d{1,2}\/\d{1,2}\/\d{4}\s+\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)/i,
+  ],
+
+  // Labels to apply based on date classification
+  labels: {
+    today: "Z_Today",
+    tomorrow: "Z_Tomorrow",
+  },
+
+  // If true, will not apply labels—useful for dry runs
+  dryRun: false,
+};
+
+/** =========================
+ * Core flow
+ * ========================= */
+
+function processProvider(provider) {
+  try {
+    const query = buildUnreadQuery(provider.from, provider.subjectIncludes);
+    const threads = GmailApp.search(query);
+
+    threads.forEach((thread) => {
+      // Consider only the first (newest) message for intent demo
+      const msg = thread.getMessages()[0];
+      if (!msg || !msg.isUnread()) return;
+
+      const token = extractTokenFromSubject(msg.getSubject(), provider.tokenPattern);
+      if (!token) return;
+
+      const matchResult = findMatchingThreadAndClassify(token);
+      if (!matchResult) return;
+
+      if (matchResult.classification === "today" || matchResult.classification === "tomorrow") {
+        const labelName = CONFIG.labels[matchResult.classification];
+        applyLabelSafely(thread, labelName);
+      }
+    });
+  } catch (err) {
+    Logger.log(`Error in processProvider(${provider.name}): ${err.message}`);
+  }
+}
+
+/** =========================
+ * Helpers — search & parse
+ * ========================= */
+
+function buildUnreadQuery(fromAddress, subjectIncludes) {
+  // Example: is:unread from:seller-a@example.com subject:Order subject:"Action Required"
+  let q = `is:unread from:${fromAddress}`;
+  (subjectIncludes || []).forEach((kw) => {
+    if (kw && kw.trim()) q += ` subject:"${kw.trim()}"`;
+  });
+  return q;
+}
+
+function extractTokenFromSubject(subject, pattern) {
+  try {
+    const m = subject ? subject.match(pattern) : null;
+    return m && m[1] ? m[1].trim() : null;
+  } catch (err) {
+    Logger.log("extractTokenFromSubject error: " + err.message);
+    return null;
+  }
+}
+
+function findMatchingThreadAndClassify(token) {
+  for (const tmpl of CONFIG.matchingSearchTemplates) {
+    const q = tmpl.replace("${TOKEN}", escapeForQuery(token));
+    const threads = GmailApp.search(q);
+
+    for (const thread of threads) {
+      const messages = thread.getMessages();
+      for (const msg of messages) {
+        const bodyText = stripHtml(msg.getBody());
+        const dtString = extractDateTimeString(bodyText);
+        if (!dtString) continue;
+
+        const classification = classifyByDate(dtString);
+        if (classification) {
+          return { classification, dtString, threadId: thread.getId() };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractDateTimeString(text) {
+  for (const rx of CONFIG.datetimeExtractors) {
+    const m = text.match(rx);
+    if (m && m[1]) return m[1].trim();
+  }
+  return null;
+}
+
+function classifyByDate(dtString) {
+  // Tries multiple parsers; returns 'today' | 'tomorrow' | 'other' | null
+  const when = parseLooseUSDateTime(dtString) || parseLooseDateTime(dtString);
+  if (!when) return null;
+
+  const today = startOfDay(new Date());
+  const tomorrow = addDays(today, 1);
+
+  const target = startOfDay(when);
+  if (sameDay(target, today)) return "today";
+  if (sameDay(target, tomorrow)) return "tomorrow";
+  return "other";
+}
+
+/** =========================
+ * Helpers — dates & labels
+ * ========================= */
+
+function parseLooseUSDateTime(s) {
+  // Matches: 9/4/2025 at 7:30 PM  OR  09/04/2025 19:30
+  // Returns Date or null
+  const m1 = s.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})\s+at\s+(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+  if (m1) {
+    const [, mm, dd, yyyy, hh, min, ampm] = m1;
+    let hours = parseInt(hh, 10) % 12;
+    if (/PM/i.test(ampm)) hours += 12;
+    return new Date(parseInt(yyyy, 10), parseInt(mm, 10) - 1, parseInt(dd, 10), hours, parseInt(min, 10));
+  }
+
+  const m2 = s.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i);
+  if (m2) {
+    const [, mm, dd, yyyy, hh, min, ampmOpt] = m2;
+    let hours = parseInt(hh, 10);
+    if (ampmOpt) {
+      hours = hours % 12 + (/PM/i.test(ampmOpt) ? 12 : 0);
+    }
+    return new Date(parseInt(yyyy, 10), parseInt(mm, 10) - 1, parseInt(dd, 10), hours, parseInt(min, 10));
+  }
+
+  return null;
+}
+
+function parseLooseDateTime(s) {
+  // Last-ditch attempt: let JS try parsing; returns Date or null
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function startOfDay(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function addDays(d, n) {
+  const copy = new Date(d.getTime());
+  copy.setDate(copy.getDate() + n);
+  return copy;
+}
+
+function sameDay(a, b) {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+function applyLabelSafely(thread, labelName) {
+  if (!labelName || CONFIG.dryRun) return;
+  const label = GmailApp.getUserLabelByName(labelName) || GmailApp.createLabel(labelName);
+  thread.addLabel(label);
+}
+
+/** =========================
+ * Helpers — misc
+ * ========================= */
+
+function stripHtml(html) {
+  return String(html || "")
+    .replace(/<\/?[^>]+(>|$)/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function escapeForQuery(s) {
+  // Minimal escaping for Gmail search queries
+  return s.replace(/"/g, '\\"');
+}
