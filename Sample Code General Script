@@ -1,0 +1,181 @@
+/**
+ * Auto Filled Labeler — Generalized
+ * Version: 2.0
+ *
+ * What it does:
+ * - Scans for vendor-specific “Final SUCCESS” emails (configurable).
+ * - Extracts an order number from the message body.
+ * - Finds related emails (subject/body contains order number) from the same vendor.
+ * - Labels related emails with a platform-specific “Filled-<Vendor>” label.
+ * - Removes "_n2f" when labeling, to keep the queue clean.
+ * - Marks the original “Final SUCCESS” email(s) as read if any related emails were found.
+ *
+ * Safe switches:
+ * - DRY_RUN: true → log actions without mutating Gmail.
+ * - TIME_WINDOW_DAYS: limit related-email search recency (optional).
+ */
+
+const DRY_RUN = false;                  // Set true to test safely
+const TIME_WINDOW_DAYS = 90;            // Use 0 to disable newer_than filter
+const IGNORE_KEYWORDS = ['ROWING'];     // Subjects containing these (case-insensitive) are ignored
+
+// Configure your platforms/vendors here.
+const PLATFORMS = [
+  {
+    name: 'GameTime',
+    fromAddress: 'sellers@e.gametime.co',
+    successSubject: 'Final SUCCESS | GameTime',
+    // Order number extraction: returns a string or null.
+    // Default extractor: between markers in HTML-stripped body.
+    extractOrderNumber: (plainBody) => extractBetween(plainBody, 'Site Order#:', 'Site:')
+  },
+  {
+    name: 'StubHub',        // StubHub emails can say “Viagogo” too depending on pipeline
+    fromAddress: 'noreply@stubhub.com',
+    successSubject: 'Final SUCCESS | Viagogo',
+    extractOrderNumber: (plainBody) => extractBetween(plainBody, 'Site Order#:', 'Site:')
+  },
+  {
+    name: 'SeatGeek',
+    fromAddress: 'sellers@seatgeek.com',
+    successSubject: 'Final SUCCESS | SeatGeek',
+    extractOrderNumber: (plainBody) => extractBetween(plainBody, 'Site Order#:', 'Site:')
+  },
+  {
+    name: 'VividSeats',
+    fromAddress: 'brokers@vividseats.com',
+    successSubject: 'Final SUCCESS | VividSeats',
+    extractOrderNumber: (plainBody) => extractBetween(plainBody, 'Site Order#:', 'Site:')
+  },
+  {
+    name: 'TickPick',
+    fromAddress: 'orders-1@tickpick.com',
+    successSubject: 'Final SUCCESS | TickPick',
+    extractOrderNumber: (plainBody) => extractBetween(plainBody, 'Site Order#:', 'Site:')
+  }
+];
+
+// Entry point
+function processFilledEmails() {
+  const dedupe = Object.create(null); // orderNumber -> array of original threads
+  for (const p of PLATFORMS) {
+    processPlatform(p, dedupe);
+  }
+}
+
+function processPlatform(p, dedupe) {
+  const successQuery = buildSuccessSearchQuery(p.successSubject);
+  const threads = GmailApp.search(successQuery);
+  log(`[${p.name}] Found ${threads.length} “Final SUCCESS” threads`);
+
+  for (const thread of threads) {
+    const messages = thread.getMessages();
+    for (const msg of messages) {
+      const subj = msg.getSubject() || '';
+      if (shouldIgnore(subj)) {
+        log(`[${p.name}] Ignoring message (subject matched ignore list): ${subj}`);
+        continue;
+      }
+      const plain = stripHtml(msg.getBody());
+      const orderNumber = safeTrim(p.extractOrderNumber(plain));
+
+      if (!orderNumber) {
+        log(`[${p.name}] No order number extracted — subject: ${subj}`);
+        continue;
+      }
+
+      // Track threads for this order number to mark as read if we find relateds
+      if (!dedupe[orderNumber]) dedupe[orderNumber] = [];
+      dedupe[orderNumber].push(thread);
+
+      // Label related emails (same vendor) that mention the order number
+      const labelName = `Filled-${p.name}`;
+      const relatedFound = findAndLabelRelated(orderNumber, p.fromAddress, labelName);
+
+      // If we labeled related emails, mark all success emails with this order as read
+      if (relatedFound) {
+        markAllSuccessEmailsRead(orderNumber, dedupe);
+      }
+    }
+  }
+}
+
+function buildSuccessSearchQuery(successSubject) {
+  // searches unread threads with exact subject
+  return `is:unread subject:"${successSubject}"`;
+}
+
+function shouldIgnore(subject) {
+  const s = (subject || '').toUpperCase();
+  return IGNORE_KEYWORDS.some(k => s.includes(k.toUpperCase()));
+}
+
+function findAndLabelRelated(orderNumber, fromAddress, labelName) {
+  const base = [`from:${fromAddress}`, `subject:"${orderNumber}" OR body:"${orderNumber}"`];
+  if (TIME_WINDOW_DAYS > 0) base.push(`newer_than:${TIME_WINDOW_DAYS}d`);
+  const query = base.join(' ');
+  log(`Related search: ${query}`);
+
+  const relatedThreads = GmailApp.search(query);
+  log(`Related threads found: ${relatedThreads.length}`);
+
+  if (relatedThreads.length === 0) return false;
+
+  const label = getOrCreateLabel(labelName);
+  const n2f = GmailApp.getUserLabelByName('_n2f'); // optional
+
+  for (const t of relatedThreads) {
+    if (!DRY_RUN) {
+      t.addLabel(label);
+      if (n2f) t.removeLabel(n2f);
+      t.markRead();
+    }
+  }
+  log(`Labeled ${relatedThreads.length} related threads with "${labelName}" and marked them read`);
+  return true;
+}
+
+function markAllSuccessEmailsRead(orderNumber, dedupe) {
+  const list = dedupe[orderNumber] || [];
+  if (list.length === 0) return;
+  for (const t of list) {
+    for (const m of t.getMessages()) {
+      if (!DRY_RUN) m.markRead();
+    }
+  }
+  log(`Marked ${list.length} “Final SUCCESS” thread(s) read for order #${orderNumber}`);
+}
+
+/* ----------------------------------------
+   Helpers
+----------------------------------------- */
+
+function getOrCreateLabel(name) {
+  let label = GmailApp.getUserLabelByName(name);
+  if (!label && !DRY_RUN) label = GmailApp.createLabel(name);
+  return label || { addToThread: () => {}, removeFromThread: () => {} };
+}
+
+function stripHtml(html) {
+  return (html || '')
+    .replace(/<\/?[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractBetween(text, startMarker, endMarker) {
+  const i = text.indexOf(startMarker);
+  if (i < 0) return '';
+  const start = i + startMarker.length;
+  const j = text.indexOf(endMarker, start);
+  if (j < 0) return '';
+  return text.substring(start, j);
+}
+
+function safeTrim(s) {
+  return (s || '').replace(/\s+/g, ' ').trim();
+}
+
+function log(s) {
+  Logger.log(s);
+}
